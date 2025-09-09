@@ -1056,3 +1056,293 @@
         (ok true)
     )
 )
+
+(define-constant ERR-INVALID-LOCK-PERIOD (err u600))
+(define-constant ERR-VESTING-NOT-FOUND (err u601))
+(define-constant ERR-VESTING-STILL-LOCKED (err u602))
+(define-constant ERR-INSUFFICIENT-VESTED-BALANCE (err u603))
+(define-constant ERR-EARLY-WITHDRAWAL-PENALTY (err u604))
+
+(define-data-var short-lock-period uint u2160)
+(define-data-var medium-lock-period uint u4320)
+(define-data-var long-lock-period uint u8640)
+(define-data-var short-lock-multiplier uint u125)
+(define-data-var medium-lock-multiplier uint u175)
+(define-data-var long-lock-multiplier uint u250)
+(define-data-var early-withdrawal-penalty uint u20)
+(define-data-var vesting-counter uint u0)
+
+(define-map VestingSchedules
+    uint
+    {
+        beneficiary: principal,
+        total-amount: uint,
+        vested-amount: uint,
+        claimed-amount: uint,
+        start-height: uint,
+        cliff-height: uint,
+        end-height: uint,
+        lock-multiplier: uint,
+        is-active: bool,
+    }
+)
+
+(define-map UserVestingIds
+    principal
+    (list 10 uint)
+)
+
+(define-map VestingRewards
+    principal
+    uint
+)
+
+(define-public (create-vesting-schedule
+        (amount uint)
+        (lock-duration uint)
+    )
+    (let (
+            (vesting-id (+ (var-get vesting-counter) u1))
+            (current-contribution (default-to u0 (map-get? Contributors tx-sender)))
+            (lock-multiplier (get-lock-multiplier lock-duration))
+            (cliff-height (+ burn-block-height lock-duration))
+            (end-height (+ cliff-height (/ lock-duration u4)))
+        )
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (> lock-multiplier u0) ERR-INVALID-LOCK-PERIOD)
+        (asserts! (<= amount current-contribution) ERR-INSUFFICIENT-FUNDS)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set VestingSchedules vesting-id {
+            beneficiary: tx-sender,
+            total-amount: amount,
+            vested-amount: u0,
+            claimed-amount: u0,
+            start-height: burn-block-height,
+            cliff-height: cliff-height,
+            end-height: end-height,
+            lock-multiplier: lock-multiplier,
+            is-active: true,
+        })
+        (let ((current-ids (default-to (list) (map-get? UserVestingIds tx-sender))))
+            (map-set UserVestingIds tx-sender
+                (unwrap-panic (as-max-len? (append current-ids vesting-id) u10))
+            )
+        )
+        (var-set vesting-counter vesting-id)
+        (ok vesting-id)
+    )
+)
+
+(define-private (get-lock-multiplier (duration uint))
+    (if (is-eq duration (var-get short-lock-period))
+        (var-get short-lock-multiplier)
+        (if (is-eq duration (var-get medium-lock-period))
+            (var-get medium-lock-multiplier)
+            (if (is-eq duration (var-get long-lock-period))
+                (var-get long-lock-multiplier)
+                u0
+            )
+        )
+    )
+)
+
+(define-public (claim-vested-tokens (vesting-id uint))
+    (let (
+            (vesting-schedule (unwrap! (map-get? VestingSchedules vesting-id) ERR-VESTING-NOT-FOUND))
+            (available-amount (get-vested-amount vesting-id))
+            (bonus-amount (calculate-vesting-bonus vesting-schedule available-amount))
+        )
+        (asserts! (is-eq tx-sender (get beneficiary vesting-schedule))
+            ERR-NOT-AUTHORIZED
+        )
+        (asserts! (get is-active vesting-schedule) ERR-VESTING-NOT-FOUND)
+        (asserts! (>= burn-block-height (get cliff-height vesting-schedule))
+            ERR-VESTING-STILL-LOCKED
+        )
+        (asserts! (> available-amount u0) ERR-INSUFFICIENT-VESTED-BALANCE)
+        (map-set VestingSchedules vesting-id
+            (merge vesting-schedule {
+                claimed-amount: (+ (get claimed-amount vesting-schedule) available-amount),
+                vested-amount: (+ (get vested-amount vesting-schedule) available-amount),
+            })
+        )
+        (try! (as-contract (stx-transfer? available-amount tx-sender tx-sender)))
+        (let ((current-rewards (default-to u0 (map-get? VestingRewards tx-sender))))
+            (map-set VestingRewards tx-sender (+ current-rewards bonus-amount))
+        )
+        (ok available-amount)
+    )
+)
+
+(define-public (emergency-withdraw-vesting (vesting-id uint))
+    (let (
+            (vesting-schedule (unwrap! (map-get? VestingSchedules vesting-id) ERR-VESTING-NOT-FOUND))
+            (remaining-amount (- (get total-amount vesting-schedule)
+                (get claimed-amount vesting-schedule)
+            ))
+            (penalty-amount (/ (* remaining-amount (var-get early-withdrawal-penalty)) u100))
+            (withdrawal-amount (- remaining-amount penalty-amount))
+        )
+        (asserts! (is-eq tx-sender (get beneficiary vesting-schedule))
+            ERR-NOT-AUTHORIZED
+        )
+        (asserts! (get is-active vesting-schedule) ERR-VESTING-NOT-FOUND)
+        (asserts! (< burn-block-height (get cliff-height vesting-schedule))
+            ERR-EARLY-WITHDRAWAL-PENALTY
+        )
+        (map-set VestingSchedules vesting-id
+            (merge vesting-schedule {
+                claimed-amount: (get total-amount vesting-schedule),
+                is-active: false,
+            })
+        )
+        (try! (as-contract (stx-transfer? withdrawal-amount tx-sender tx-sender)))
+        (ok withdrawal-amount)
+    )
+)
+
+(define-read-only (get-vested-amount (vesting-id uint))
+    (match (map-get? VestingSchedules vesting-id)
+        vesting-schedule (let (
+                (current-time burn-block-height)
+                (cliff-time (get cliff-height vesting-schedule))
+                (end-time (get end-height vesting-schedule))
+                (total-amount (get total-amount vesting-schedule))
+                (claimed-amount (get claimed-amount vesting-schedule))
+            )
+            (if (< current-time cliff-time)
+                u0
+                (if (>= current-time end-time)
+                    (- total-amount claimed-amount)
+                    (let (
+                            (vesting-duration (- end-time cliff-time))
+                            (elapsed-time (- current-time cliff-time))
+                            (vested-portion (/ (* total-amount elapsed-time) vesting-duration))
+                        )
+                        (if (> vested-portion claimed-amount)
+                            (- vested-portion claimed-amount)
+                            u0
+                        )
+                    )
+                )
+            )
+        )
+        u0
+    )
+)
+
+(define-private (calculate-vesting-bonus
+        (vesting-schedule {
+            beneficiary: principal,
+            total-amount: uint,
+            vested-amount: uint,
+            claimed-amount: uint,
+            start-height: uint,
+            cliff-height: uint,
+            end-height: uint,
+            lock-multiplier: uint,
+            is-active: bool,
+        })
+        (amount uint)
+    )
+    (let (
+            (multiplier (get lock-multiplier vesting-schedule))
+            (base-bonus (/ (* amount (- multiplier u100)) u100))
+        )
+        base-bonus
+    )
+)
+
+(define-public (get-vesting-voting-power (user principal))
+    (let ((vesting-ids (default-to (list) (map-get? UserVestingIds user))))
+        (ok (fold calculate-vesting-power vesting-ids u0))
+    )
+)
+
+(define-private (calculate-vesting-power
+        (vesting-id uint)
+        (acc uint)
+    )
+    (match (map-get? VestingSchedules vesting-id)
+        schedule (if (and
+                (get is-active schedule)
+                (>= burn-block-height (get cliff-height schedule))
+            )
+            (let (
+                    (locked-amount (- (get total-amount schedule) (get claimed-amount schedule)))
+                    (multiplier (get lock-multiplier schedule))
+                    (bonus-power (/ (* locked-amount multiplier) u100))
+                )
+                (+ acc bonus-power)
+            )
+            acc
+        )
+        acc
+    )
+)
+
+(define-public (withdraw-vesting-rewards)
+    (let ((reward-balance (default-to u0 (map-get? VestingRewards tx-sender))))
+        (asserts! (> reward-balance u0) ERR-NO-REWARDS)
+        (map-delete VestingRewards tx-sender)
+        (try! (as-contract (stx-transfer? reward-balance tx-sender tx-sender)))
+        (ok reward-balance)
+    )
+)
+
+(define-read-only (get-vesting-schedule (vesting-id uint))
+    (ok (map-get? VestingSchedules vesting-id))
+)
+
+(define-read-only (get-user-vesting-ids (user principal))
+    (ok (default-to (list) (map-get? UserVestingIds user)))
+)
+
+(define-read-only (get-vesting-rewards (user principal))
+    (ok (default-to u0 (map-get? VestingRewards user)))
+)
+
+(define-read-only (get-total-locked-amount (user principal))
+    (let ((vesting-ids (default-to (list) (map-get? UserVestingIds user))))
+        (ok (fold calculate-locked-amount vesting-ids u0))
+    )
+)
+
+(define-private (calculate-locked-amount
+        (vesting-id uint)
+        (acc uint)
+    )
+    (match (map-get? VestingSchedules vesting-id)
+        schedule (if (get is-active schedule)
+            (+ acc (- (get total-amount schedule) (get claimed-amount schedule)))
+            acc
+        )
+        acc
+    )
+)
+
+(define-public (update-vesting-settings
+        (short-period uint)
+        (medium-period uint)
+        (long-period uint)
+        (short-mult uint)
+        (medium-mult uint)
+        (long-mult uint)
+        (penalty uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get admin)) ERR-NOT-AUTHORIZED)
+        (asserts! (> short-period u0) ERR-INVALID-LOCK-PERIOD)
+        (asserts! (> medium-period short-period) ERR-INVALID-LOCK-PERIOD)
+        (asserts! (> long-period medium-period) ERR-INVALID-LOCK-PERIOD)
+        (asserts! (<= penalty u50) ERR-INVALID-AMOUNT)
+        (var-set short-lock-period short-period)
+        (var-set medium-lock-period medium-period)
+        (var-set long-lock-period long-period)
+        (var-set short-lock-multiplier short-mult)
+        (var-set medium-lock-multiplier medium-mult)
+        (var-set long-lock-multiplier long-mult)
+        (var-set early-withdrawal-penalty penalty)
+        (ok true)
+    )
+)
