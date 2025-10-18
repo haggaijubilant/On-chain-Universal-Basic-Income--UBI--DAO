@@ -1346,3 +1346,306 @@
         (ok true)
     )
 )
+
+(define-constant ERR-CANNOT-DELEGATE-TO-SELF (err u700))
+(define-constant ERR-DELEGATION-CHAIN-TOO-LONG (err u701))
+(define-constant ERR-CIRCULAR-DELEGATION (err u702))
+(define-constant ERR-NO-DELEGATION-FOUND (err u703))
+(define-constant ERR-ALREADY-VOTED-DIRECTLY (err u704))
+
+(define-data-var max-delegation-depth uint u5)
+(define-data-var delegation-counter uint u0)
+
+(define-map VotingDelegations
+    principal
+    {
+        delegate: principal,
+        delegated-at-height: uint,
+        is-active: bool,
+    }
+)
+
+(define-map DelegationPower
+    principal
+    {
+        direct-delegators: uint,
+        total-voting-power: uint,
+        last-updated: uint,
+    }
+)
+
+(define-map DelegatorsList
+    {
+        delegate: principal,
+        index: uint,
+    }
+    principal
+)
+
+(define-map DelegatorsCount
+    principal
+    uint
+)
+
+(define-public (delegate-voting-power (delegate-to principal))
+    (let ((current-delegation (map-get? VotingDelegations tx-sender)))
+        (asserts! (not (is-eq tx-sender delegate-to)) ERR-CANNOT-DELEGATE-TO-SELF)
+        (match current-delegation
+            existing-delegation (begin
+                (if (get is-active existing-delegation)
+                    (unwrap-panic (remove-delegation-power (get delegate existing-delegation)
+                        tx-sender
+                    ))
+                    true
+                )
+                (map-set VotingDelegations tx-sender {
+                    delegate: delegate-to,
+                    delegated-at-height: burn-block-height,
+                    is-active: true,
+                })
+                (unwrap-panic (add-delegation-power delegate-to tx-sender))
+            )
+            (begin
+                (map-set VotingDelegations tx-sender {
+                    delegate: delegate-to,
+                    delegated-at-height: burn-block-height,
+                    is-active: true,
+                })
+                (unwrap-panic (add-delegation-power delegate-to tx-sender))
+            )
+        )
+        (var-set delegation-counter (+ (var-get delegation-counter) u1))
+        (ok true)
+    )
+)
+
+(define-public (revoke-delegation)
+    (let ((delegation (unwrap! (map-get? VotingDelegations tx-sender) ERR-NO-DELEGATION-FOUND)))
+        (asserts! (get is-active delegation) ERR-NO-DELEGATION-FOUND)
+        (map-set VotingDelegations tx-sender
+            (merge delegation { is-active: false })
+        )
+        (unwrap-panic (remove-delegation-power (get delegate delegation) tx-sender))
+        (ok true)
+    )
+)
+
+(define-private (add-delegation-power
+        (delegate principal)
+        (delegator principal)
+    )
+    (let (
+            (current-power (default-to {
+                direct-delegators: u0,
+                total-voting-power: u0,
+                last-updated: u0,
+            }
+                (map-get? DelegationPower delegate)
+            ))
+            (delegator-contribution (default-to u0 (map-get? Contributors delegator)))
+            (delegator-weighted (unwrap-panic (get-weighted-voting-power delegator)))
+            (voting-power (if (> delegator-weighted u0)
+                delegator-weighted
+                delegator-contribution
+            ))
+            (delegators-count (default-to u0 (map-get? DelegatorsCount delegate)))
+        )
+        (map-set DelegationPower delegate {
+            direct-delegators: (+ (get direct-delegators current-power) u1),
+            total-voting-power: (+ (get total-voting-power current-power) voting-power),
+            last-updated: burn-block-height,
+        })
+        (map-set DelegatorsList {
+            delegate: delegate,
+            index: delegators-count,
+        }
+            delegator
+        )
+        (map-set DelegatorsCount delegate (+ delegators-count u1))
+        (ok true)
+    )
+)
+
+(define-private (remove-delegation-power
+        (delegate principal)
+        (delegator principal)
+    )
+    (let (
+            (current-power (unwrap! (map-get? DelegationPower delegate) ERR-NO-DELEGATION-FOUND))
+            (delegator-contribution (default-to u0 (map-get? Contributors delegator)))
+            (delegator-weighted (unwrap-panic (get-weighted-voting-power delegator)))
+            (voting-power (if (> delegator-weighted u0)
+                delegator-weighted
+                delegator-contribution
+            ))
+        )
+        (map-set DelegationPower delegate {
+            direct-delegators: (if (> (get direct-delegators current-power) u0)
+                (- (get direct-delegators current-power) u1)
+                u0
+            ),
+            total-voting-power: (if (> (get total-voting-power current-power) voting-power)
+                (- (get total-voting-power current-power) voting-power)
+                u0
+            ),
+            last-updated: burn-block-height,
+        })
+        (ok true)
+    )
+)
+
+(define-public (get-delegated-voting-power (voter principal))
+    (let (
+            (own-contribution (default-to u0 (map-get? Contributors voter)))
+            (own-weighted (unwrap-panic (get-weighted-voting-power voter)))
+            (own-power (if (> own-weighted u0)
+                own-weighted
+                own-contribution
+            ))
+            (delegation-info (default-to {
+                direct-delegators: u0,
+                total-voting-power: u0,
+                last-updated: u0,
+            }
+                (map-get? DelegationPower voter)
+            ))
+        )
+        (ok (+ own-power (get total-voting-power delegation-info)))
+    )
+)
+
+(define-public (vote-with-delegation
+        (proposal-id uint)
+        (vote-for bool)
+    )
+    (let (
+            (proposal (unwrap! (map-get? Proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
+            (total-power (unwrap! (get-delegated-voting-power tx-sender) ERR-NOT-AUTHORIZED))
+            (existing-vote (map-get? ProposalVotes {
+                proposal-id: proposal-id,
+                voter: tx-sender,
+            }))
+        )
+        (asserts! (> total-power u0) ERR-NOT-AUTHORIZED)
+        (asserts! (< burn-block-height (get end-height proposal))
+            ERR-VOTING-ENDED
+        )
+        (asserts! (is-none existing-vote) ERR-ALREADY-VOTED)
+        (map-set ProposalVotes {
+            proposal-id: proposal-id,
+            voter: tx-sender,
+        } {
+            vote-weight: total-power,
+            vote-for: vote-for,
+        })
+        (map-set Proposals proposal-id
+            (merge proposal {
+                votes-for: (if vote-for
+                    (+ (get votes-for proposal) total-power)
+                    (get votes-for proposal)
+                ),
+                votes-against: (if vote-for
+                    (get votes-against proposal)
+                    (+ (get votes-against proposal) total-power)
+                ),
+            })
+        )
+        (unwrap-panic (increment-governance-participation tx-sender))
+        (ok true)
+    )
+)
+
+(define-public (vote-milestone-with-delegation
+        (project-id uint)
+        (milestone-id uint)
+        (approve bool)
+    )
+    (let (
+            (milestone (unwrap!
+                (map-get? Milestones {
+                    project-id: project-id,
+                    milestone-id: milestone-id,
+                })
+                ERR-MILESTONE-NOT-FOUND
+            ))
+            (total-power (unwrap! (get-delegated-voting-power tx-sender) ERR-NOT-AUTHORIZED))
+            (existing-vote (map-get? MilestoneVotes {
+                project-id: project-id,
+                milestone-id: milestone-id,
+                voter: tx-sender,
+            }))
+        )
+        (asserts! (> total-power u0) ERR-NOT-AUTHORIZED)
+        (asserts! (get submitted milestone) ERR-MILESTONE-NOT-FOUND)
+        (asserts! (< burn-block-height (get vote-end-height milestone))
+            ERR-VOTING-ENDED
+        )
+        (asserts! (is-none existing-vote) ERR-ALREADY-VOTED)
+        (map-set MilestoneVotes {
+            project-id: project-id,
+            milestone-id: milestone-id,
+            voter: tx-sender,
+        }
+            approve
+        )
+        (map-set Milestones {
+            project-id: project-id,
+            milestone-id: milestone-id,
+        }
+            (merge milestone {
+                votes-for: (if approve
+                    (+ (get votes-for milestone) total-power)
+                    (get votes-for milestone)
+                ),
+                votes-against: (if approve
+                    (get votes-against milestone)
+                    (+ (get votes-against milestone) total-power)
+                ),
+            })
+        )
+        (unwrap-panic (increment-project-support tx-sender))
+        (ok true)
+    )
+)
+
+(define-read-only (get-delegation-info (user principal))
+    (ok (map-get? VotingDelegations user))
+)
+
+(define-read-only (get-delegate-power (delegate principal))
+    (ok (map-get? DelegationPower delegate))
+)
+
+(define-read-only (get-delegators-count (delegate principal))
+    (ok (default-to u0 (map-get? DelegatorsCount delegate)))
+)
+
+(define-read-only (get-delegator-by-index
+        (delegate principal)
+        (index uint)
+    )
+    (ok (map-get? DelegatorsList {
+        delegate: delegate,
+        index: index,
+    }))
+)
+
+(define-read-only (get-active-delegate (user principal))
+    (match (map-get? VotingDelegations user)
+        delegation (if (get is-active delegation)
+            (ok (some (get delegate delegation)))
+            (ok none)
+        )
+        (ok none)
+    )
+)
+
+(define-public (update-delegation-settings (new-max-depth uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get admin)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-max-depth u0) ERR-INVALID-AMOUNT)
+        (asserts! (<= new-max-depth u10) ERR-INVALID-AMOUNT)
+        (var-set max-delegation-depth new-max-depth)
+        (ok true)
+    )
+)
