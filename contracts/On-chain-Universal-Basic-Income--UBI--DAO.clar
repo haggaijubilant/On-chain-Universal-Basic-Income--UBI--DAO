@@ -1649,3 +1649,88 @@
         (ok true)
     )
 )
+
+(define-read-only (get-user-dashboard (user principal))
+    (let (
+            (contribution (default-to u0 (map-get? Contributors user)))
+            (eligible (default-to false (map-get? EligibleRecipients user)))
+            (current-period (get-current-period))
+            (claimed-entry (map-get? Recipients {
+                recipient: user,
+                period: current-period,
+            }))
+            (has-claimed-current (is-some claimed-entry))
+            (profile (map-get? ContributorProfiles user))
+            (metrics (map-get? ImpactMetrics user))
+            (stake (map-get? Stakes user))
+            (stake-rewards (default-to u0 (map-get? StakeRewards user)))
+            (pending-stake-rewards (unwrap-panic (get-pending-rewards user)))
+            (vesting-ids (default-to (list) (map-get? UserVestingIds user)))
+            (total-locked (unwrap-panic (get-total-locked-amount user)))
+            (vesting-rewards (default-to u0 (map-get? VestingRewards user)))
+            (delegation (map-get? VotingDelegations user))
+            (delegate-power (map-get? DelegationPower user))
+            (weighted-power (match metrics
+                m (get weighted-voting-power m)
+                u0
+            ))
+            (delegated-from (default-to {
+                direct-delegators: u0,
+                total-voting-power: u0,
+                last-updated: u0,
+            }
+                delegate-power
+            ))
+            (delegated-voting-power (+
+                (if (> weighted-power u0)
+                    weighted-power
+                    contribution
+                )
+                (get total-voting-power delegated-from)
+            ))
+            (community-reputation (match metrics
+                m (get community-reputation m)
+                u0
+            ))
+            (governance-participation (match profile
+                p (get governance-participation p)
+                u0
+            ))
+            (project-support-count (match profile
+                p (get project-support-count p)
+                u0
+            ))
+            (multiplier (match profile
+                p (get impact-multiplier p)
+                (var-get base-multiplier)
+            ))
+            (active-delegate (match delegation
+                d (if (get is-active d)
+                    (some (get delegate d))
+                    none
+                )
+                none
+            ))
+        )
+        (ok {
+            user: user,
+            contribution: contribution,
+            eligible: eligible,
+            current-period: current-period,
+            has-claimed-current: has-claimed-current,
+            multiplier: multiplier,
+            governance-participation: governance-participation,
+            project-support-count: project-support-count,
+            weighted-voting-power: weighted-power,
+            delegated-voting-power: delegated-voting-power,
+            community-reputation: community-reputation,
+            stake: stake,
+            stake-rewards: stake-rewards,
+            pending-stake-rewards: pending-stake-rewards,
+            total-locked: total-locked,
+            vesting-rewards: vesting-rewards,
+            vesting-ids: vesting-ids,
+            active-delegate: active-delegate,
+        })
+    )
+)
